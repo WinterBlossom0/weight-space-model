@@ -1,0 +1,236 @@
+"""Compile forward chaining and proof reconstruction over token sequences."""
+
+
+def reasoning(p):
+    def take_store(r):
+        p.call("take")
+        p.store(r)
+
+    def append(r):
+        p.load(r)
+        p.emit("SWAP")
+        p.emit("APPEND")
+        p.store(r)
+
+    def pop_front(r):
+        p.load(r)
+        p.emit("UNCONS")
+        p.emit("SWAP")
+        p.store(r)
+
+    def singleton():
+        p.emit("EMPTY")
+        p.emit("SWAP")
+        p.emit("APPEND")
+
+    def equals(word):
+        p.literal(word)
+        p.emit("EQ")
+
+    def route_word(words, fallback, prefix):
+        for i, (word, dest) in enumerate(words.items()):
+            label = f"{prefix}.next.{i}"
+            p.emit("DUP")
+            equals(word)
+            p.branch({1: prefix + ".hit." + str(i)}, label)
+            p.label(prefix + ".hit." + str(i))
+            p.emit("DROP")
+            p.jump(dest)
+            p.label(label)
+        p.emit("DROP")
+        p.jump(fallback)
+
+    p.label("reason")
+    for reg in ("edges", "seeds", "goal"):
+        p.clear(reg)
+    p.push(0)
+    p.store("logic.mode")
+    p.label("logic.clause")
+    p.test("q", "logic.word", "logic.ready")
+    p.label("logic.word")
+    p.call("take")
+    route_word(
+        {
+            "all": "mode.all",
+            "if": "mode.if",
+            "given": "mode.given",
+            "are": "mode.are",
+            "is": "mode.is",
+            ".": "logic.clause",
+            "?": "logic.clause",
+            ";": "logic.clause",
+        },
+        "logic.error",
+        "logic.route",
+    )
+    # Keep categorical inclusion and propositional implication in distinct
+    # contexts. A given proposition cannot establish a universal inclusion.
+    for word, mode in (("all", 1), ("are", 1), ("if", 2), ("given", 2), ("is", 2)):
+        p.label("mode." + word)
+        p.load("logic.mode")
+        p.branch({0: "mode.set." + word, mode: "logic." + word}, "logic.error")
+        p.label("mode.set." + word)
+        p.push(mode)
+        p.store("logic.mode")
+        p.jump("logic." + word)
+    # Collect nonempty phrases up to a separator and record which separator ended them.
+    for mode, delimiters in (
+        ("leftall", ("are",)),
+        ("leftif", ("then",)),
+        ("phrase", (".", "?", ";")),
+    ):
+        base = "collect." + mode
+        p.label(base)
+        p.clear("phrase")
+        p.label(base + ".loop")
+        p.test("q", base + ".word", base + ".end")
+        p.label(base + ".word")
+        take_store("word")
+        for i, word in enumerate(delimiters):
+            nex = base + ".delim." + str(i)
+            p.load("word")
+            equals(word)
+            p.branch({1: base + ".return"}, nex)
+            p.label(nex)
+        p.load("word")
+        equals(",")
+        p.branch({1: base + ".loop"}, base + ".save")
+        p.label(base + ".save")
+        p.load("word")
+        append("phrase")
+        p.jump(base + ".loop")
+        p.label(base + ".end")
+        p.jump(base + ".return" if mode == "phrase" else "logic.error")
+        p.label(base + ".return")
+        p.test("phrase", base + ".ok", "logic.error")
+        p.label(base + ".ok")
+        p.load("phrase")
+        p.ret()
+
+    for tag, mode in (("all", "leftall"), ("if", "leftif")):
+        p.label("logic." + tag)
+        p.call("collect." + mode)
+        p.call("collect.phrase")
+        p.emit("PAIR")
+        append("edges")
+        p.jump("logic.clause")
+    p.label("logic.given")
+    p.call("collect.phrase")
+    append("seeds")
+    p.jump("logic.clause")
+    p.label("logic.are")
+    p.call("peek")
+    equals("all")
+    p.branch({1: "logic.skipall"}, "logic.subject")
+    p.label("logic.skipall")
+    p.call("take")
+    p.emit("DROP")
+    p.label("logic.subject")
+    p.test("q", "logic.subject.read", "logic.error")
+    p.label("logic.subject.read")
+    p.call("take")
+    singleton()
+    append("seeds")
+    p.call("peek")
+    equals("also")
+    p.branch({1: "logic.skipalso"}, "logic.predicate")
+    p.label("logic.skipalso")
+    p.call("take")
+    p.emit("DROP")
+    p.label("logic.predicate")
+    p.call("collect.phrase")
+    p.store("goal")
+    p.jump("logic.queryend")
+    p.label("logic.is")
+    p.call("collect.phrase")
+    p.emit("DUP")
+    p.emit("UNSNOC")
+    equals("true")
+    p.branch({1: "logic.striptrue"}, "logic.keep")
+    p.label("logic.striptrue")
+    p.emit("SWAP")
+    p.emit("DROP")
+    p.jump("logic.isgoal")
+    p.label("logic.keep")
+    p.emit("DROP")
+    p.label("logic.isgoal")
+    p.store("goal")
+    p.label("logic.queryend")
+    p.test("q", "logic.error", "logic.ready")
+    p.label("logic.ready")
+    p.test("goal", "logic.seedcheck", "logic.error")
+    p.label("logic.seedcheck")
+    p.test("seeds", "bfs.start", "logic.error")
+
+    p.label("bfs.start")
+    p.clear("queue")
+    p.load("seeds")
+    p.store("seen")
+    p.label("bfs.seedloop")
+    p.test("seeds", "bfs.seed", "bfs.loop")
+    p.label("bfs.seed")
+    pop_front("seeds")
+    singleton()
+    append("queue")
+    p.jump("bfs.seedloop")
+    p.label("bfs.loop")
+    p.test("queue", "bfs.pop", "logic.unknown")
+    p.label("bfs.pop")
+    pop_front("queue")
+    p.emit("DUP")
+    p.store("path")
+    p.emit("UNSNOC")
+    p.emit("SWAP")
+    p.emit("DROP")
+    p.emit("DUP")
+    p.store("node")
+    p.load("goal")
+    p.emit("EQ")
+    p.branch({1: "bfs.proof"}, "bfs.edges")
+    p.label("bfs.edges")
+    p.load("edges")
+    p.store("pending")
+    p.label("bfs.scan")
+    p.test("pending", "bfs.edge", "bfs.loop")
+    p.label("bfs.edge")
+    pop_front("pending")
+    p.emit("UNPAIR")
+    p.store("next.node")
+    p.load("node")
+    p.emit("EQ")
+    p.branch({1: "bfs.checkseen"}, "bfs.scan")
+    p.label("bfs.checkseen")
+    p.load("seen")
+    p.load("next.node")
+    p.emit("HAS")
+    p.branch({1: "bfs.scan"}, "bfs.enqueue")
+    p.label("bfs.enqueue")
+    p.load("next.node")
+    append("seen")
+    p.load("path")
+    p.load("next.node")
+    p.emit("APPEND")
+    append("queue")
+    p.jump("bfs.scan")
+    p.label("bfs.proof")
+    p.literal("Yes. ")
+    p.call("say")
+    p.label("bfs.printnode")
+    pop_front("path")
+    p.store("node.words")
+    p.label("bfs.printword")
+    pop_front("node.words")
+    p.call("say")
+    p.test("node.words", "bfs.space", "bfs.nextnode")
+    p.label("bfs.space")
+    p.emit("EMIT", 32)
+    p.jump("bfs.printword")
+    p.label("bfs.nextnode")
+    p.test("path", "bfs.arrow", "bfs.done")
+    p.label("bfs.arrow")
+    p.literal(" -> ")
+    p.call("say")
+    p.jump("bfs.printnode")
+    p.label("bfs.done")
+    p.emit("EMIT", 46)
+    p.emit("HALT")
